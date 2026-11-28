@@ -37,7 +37,8 @@ USAGE = f"""odoo-safe-mcp v{__version__} — AI firewall & MCP server for Odoo E
 Usage:
   odoo-safe-mcp           Run the MCP server (stdio)
   odoo-safe-mcp doctor    Diagnose configuration, Odoo access and Pro Guard
-  odoo-safe-mcp init      Guided setup for Claude Desktop / Cursor
+  odoo-safe-mcp status    Show active profile, pending approvals and Guard status
+  odoo-safe-mcp init      Guided setup for Claude Desktop / Cursor (--name <alias>)
   odoo-safe-mcp --version
 
 Environment:
@@ -111,6 +112,38 @@ async def run_doctor(cfg: Config) -> int:
             report(WARN, "This user can read system parameters (administrator rights). Create a dedicated bot user with only the business rights the agent needs.")
         except Exception:
             report(OK, "Least privilege: the user cannot read system parameters")
+
+        # Check Odoo 18/19+ API key expiration proactively (non-admin keys expire every 90 days by default)
+        try:
+            from datetime import datetime, timezone
+
+            ak_rows = await odoo.execute(
+                "res.users.apikeys",
+                "search_read",
+                [[["user_id", "=", uid]]],
+                {"fields": ["name", "expiration_date"], "limit": 10},
+            )
+            soonest_days = None
+            for row in ak_rows or []:
+                exp = row.get("expiration_date")
+                if isinstance(exp, str) and exp.strip():
+                    try:
+                        exp_dt = datetime.fromisoformat(exp.strip().replace("Z", "+00:00"))
+                        if exp_dt.tzinfo is None:
+                            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                        delta_days = (exp_dt - datetime.now(timezone.utc)).total_seconds() / 86400.0
+                        if soonest_days is None or delta_days < soonest_days:
+                            soonest_days = delta_days
+                    except ValueError:
+                        continue
+            if soonest_days is not None and soonest_days <= 0:
+                report(WARN, "An Odoo API key for this user is expired: regenerate it before production fails.")
+            elif soonest_days is not None and soonest_days <= 14:
+                report(WARN, f"Odoo API key expires in {soonest_days:.0f} day(s): schedule key rotation.")
+        except Exception:
+            major = (info.get("server_version_info") or [0])[0]
+            if isinstance(major, int) and major >= 18:
+                report(OK, "Tip (Odoo 18+): non-admin API keys expire after 90 days by default; rotate periodically.")
 
         if cfg.dry_run:
             report(OK, "Dry-run active: writes are simulated, Odoo is never modified")
@@ -208,7 +241,39 @@ def write_client_config(path: Path, name: str, entry: Dict[str, Any]) -> Optiona
     return backup
 
 
-def run_init(ask: Callable[[str], str] = input, ask_secret: Callable[[str], str] = getpass.getpass) -> int:
+async def run_status(cfg: Config) -> int:
+    from odoo_safe_mcp.pending import PendingStore
+    from odoo_safe_mcp.server import _tenant_scope
+
+    _print(f"odoo-safe-mcp v{__version__} — status\n")
+    _print(f"Target:      {cfg.url or '(unset)'} · db={cfg.db or '(unset)'} · user={cfg.username or '(unset)'}")
+    _print(f"Policy:      pii_mode={cfg.pii_mode} · dry_run={cfg.dry_run} · draft_max_amount={cfg.draft_max_amount} · companies={list(cfg.allowed_company_ids)}")
+    pending_items = PendingStore(cfg.state_dir).list_pending(expected_scope=_tenant_scope(cfg))
+    _print(f"Local queue: {len(pending_items)} pending approval(s) in {cfg.state_dir}")
+    if not cfg.has_pro:
+        _print("Guard plan:  Community (no ODOO_SAFE_GUARD_KEY set)")
+        return 0
+    async with open_client(cfg) as client:
+        guard = GuardClient(cfg, client)
+        try:
+            lic = await guard.license()
+            dbs = lic.get("databases") or []
+            channels = [name for name, on in (lic.get("approval_channels") or {}).items() if on]
+            _print(
+                f"Guard plan:  {lic.get('plan')} ({lic.get('status')}) · {len(dbs)}/{lic.get('max_databases')} DBs {dbs} · "
+                f"channels={channels} · writes_paused={bool(lic.get('writes_paused'))}"
+            )
+            return 0
+        except Exception as exc:
+            _print(f"{FAIL} Guard status error: {sanitize_error(str(exc), cfg)}")
+            return 1
+
+
+def run_init(
+    ask: Callable[[str], str] = input,
+    ask_secret: Callable[[str], str] = getpass.getpass,
+    server_name: Optional[str] = None,
+) -> int:
     _print(f"odoo-safe-mcp v{__version__} — setup\n")
     _print("Tip: create a dedicated Odoo user for the AI (e.g. 'ai-bot') with only the rights it needs,")
     _print("then generate an API key for it in Preferences → Account Security.\n")
@@ -219,6 +284,10 @@ def run_init(ask: Callable[[str], str] = input, ask_secret: Callable[[str], str]
         "ODOO_API_KEY": ask_secret("API key (hidden): ").strip(),
         "ODOO_SAFE_GUARD_KEY": ask_secret("Pro Guard licence (optional, Enter to skip): ").strip(),
     }
+    chosen_name = (server_name or "").strip() or SERVER_NAME
+    if chosen_name != SERVER_NAME:
+        env["ODOO_SAFE_STATE_DIR"] = str(Path.home() / ".odoo-safe-mcp" / chosen_name)
+
     cfg = replace(get_config(), url=env["ODOO_URL"], db=env["ODOO_DB"], username=env["ODOO_USERNAME"], api_key=env["ODOO_API_KEY"], guard_key=env["ODOO_SAFE_GUARD_KEY"])
     _print("")
     if asyncio.run(run_doctor(cfg)) and ask("\nSome checks failed. Save the configuration anyway? [y/N] ").strip().lower() != "y":
@@ -229,9 +298,9 @@ def run_init(ask: Callable[[str], str] = input, ask_secret: Callable[[str], str]
         _print(f"{WARN} 'uvx' was not found on PATH; configured Python executable ({sys.executable}) instead.")
     _print("")
     for client, path in client_config_paths().items():
-        if ask(f"Add to {client} ({path})? [Y/n] ").strip().lower() in ("", "y", "yes", "s", "si", "sí"):
-            backup = write_client_config(path, SERVER_NAME, entry)
-            _print(f"{OK} {client} configured" + (f" (backup: {backup.name})" if backup else ""))
+        if ask(f"Add '{chosen_name}' to {client} ({path})? [Y/n] ").strip().lower() in ("", "y", "yes", "s", "si", "sí"):
+            backup = write_client_config(path, chosen_name, entry)
+            _print(f"{OK} {client} configured ({chosen_name})" + (f" (backup: {backup.name})" if backup else ""))
     _print("\nRestart your AI client and ask: \"How many customers do we have in Odoo?\"")
     return 0
 
@@ -250,8 +319,15 @@ def main(argv: Optional[List[str]] = None) -> None:
         return
     if command == "doctor":
         sys.exit(asyncio.run(run_doctor(get_config())))
+    if command == "status":
+        sys.exit(asyncio.run(run_status(get_config())))
     if command == "init":
-        sys.exit(run_init())
+        alias = None
+        if len(argv) >= 3 and argv[1] in ("--name", "-n"):
+            alias = argv[2]
+        elif len(argv) >= 2 and argv[1].startswith("--name="):
+            alias = argv[1].split("=", 1)[1]
+        sys.exit(run_init(server_name=alias))
     if command:
         _print(USAGE)
         sys.exit(2)

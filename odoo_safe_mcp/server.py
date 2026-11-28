@@ -30,6 +30,7 @@ from odoo_safe_mcp.rules import (
     find_pii_read_oracle,
     redact_pii_output,
     redact_sensitive_output,
+    scrub_pii_text,
 )
 from odoo_safe_mcp.trust import DecisionError, sha256_hex, verify_decision
 
@@ -239,13 +240,33 @@ async def _execute_local_odoo(cfg: Config, model: str, method: str, args: List[A
 
 # --- Guarded writes (zero-credential) ----------------------------------------------------------
 
+def _tenant_scope(cfg: Config) -> str:
+    """Stable hash of (ODOO_URL, ODOO_DB) to prevent cross-client approval collisions when db names match."""
+    if not cfg.url:
+        return ""
+    base = f"{cfg.url.strip().rstrip('/').lower()}|{cfg.db.strip()}"
+    return sha256_hex(base)[:16]
+
+
+def _scrub_export_data(value: Any, pii_mode: str) -> Any:
+    if pii_mode not in ("mask", "strict"):
+        return value
+    if isinstance(value, str):
+        return scrub_pii_text(value, pii_mode)
+    if isinstance(value, list):
+        return [_scrub_export_data(v, pii_mode) for v in value]
+    if isinstance(value, dict):
+        return {k: _scrub_export_data(v, pii_mode) for k, v in value.items()}
+    return value
+
+
 def _note_html(risk: str, model: str, method: str, approver: str, op_sha: str) -> str:
     if risk == RiskLevel.YELLOW.value:
         return (
             "🤖 <b>[Odoo Safe MCP]</b> Creado en borrador por un agente de IA bajo la política de borradores protegidos."
             f" Huella <code>{op_sha[:12]}</code>."
         )
-    who = html.escape(approver.split(":")[-1] if approver else "supervisor")
+    who = html.escape(approver or "supervisor")
     return (
         f"🛡️ <b>[Odoo Safe MCP]</b> Operación <code>{html.escape(model)}.{html.escape(method)}</code> aprobada por "
         f"<b>{who}</b> y ejecutada por el agente de IA. Huella <code>{op_sha[:12]}</code>."
@@ -296,12 +317,15 @@ async def _execute_approved(cfg: Config, guard: GuardClient, store: PendingStore
             notes_posted += await odoo.post_note(op["model"], record_id, _note_html(decision["risk"], op["model"], op["method"], decision.get("approver", ""), op_sha))
 
     await guard.report_result(intent_id, "EXECUTED", result_sha256=sha256_hex(json.dumps(result, default=str)))
+    result_out = redact_pii_output(redact_sensitive_output(result), cfg.pii_mode)
+    if op.get("method") == "export_data" and cfg.pii_mode != "off":
+        result_out = _scrub_export_data(result_out, cfg.pii_mode)
     summary = {
         "status": "EXECUTED",
         "risk_level": decision["risk"],
         "intent_id": intent_id,
         "approved_by": decision.get("approver"),
-        "result": redact_pii_output(redact_sensitive_output(result), cfg.pii_mode),
+        "result": result_out,
     }
     if note_ids and not notes_posted:
         summary["audit_note"] = "Not posted in the Chatter: give the AI user an email address in Odoo (run odoo-safe-mcp doctor)."
@@ -350,8 +374,10 @@ def _extract_write_dicts(method: str, args: List[Any], kwargs: Dict[str, Any]) -
     raw: Any = None
     if method == "create":
         raw = args[0] if args else kwargs.get("vals_list") if "vals_list" in kwargs else kwargs.get("vals")
-    elif method == "write":
+    elif method in ("write", "web_save"):
         raw = args[1] if len(args) > 1 else kwargs.get("vals")
+    elif method == "copy":
+        raw = args[1] if len(args) > 1 else kwargs.get("default")
     if isinstance(raw, dict):
         return [raw]
     if isinstance(raw, list):
@@ -364,7 +390,7 @@ def _check_company_write_lock(cfg: Config, model: str, method: str, args: List[A
         return
     if -1 in cfg.allowed_company_ids:
         raise OdooSafeError("Invalid ODOO_ALLOWED_COMPANY_IDS configuration (fail-closed).")
-    if method not in ("create", "write"):
+    if method not in ("create", "write", "copy", "web_save"):
         return
     allowed = set(cfg.allowed_company_ids)
     for item in _extract_write_dicts(method, args, kwargs):
@@ -420,7 +446,11 @@ async def _guarded_write(cfg: Config, model: str, method: str, eval_res: RuleEva
         intent_id = str(resp.get("intent_id") or "")
         if not valid_intent_id(intent_id):
             raise OdooSafeError("Pro Guard returned an invalid intent id. Nothing was executed.")
-        store.save(intent_id, op_json, {"model": norm_model, "method": norm_method, "db": cfg.db, "risk": resp.get("risk_level")})
+        store.save(
+            intent_id,
+            op_json,
+            {"model": norm_model, "method": norm_method, "db": cfg.db, "risk": resp.get("risk_level"), "tenant_scope": _tenant_scope(cfg)},
+        )
         if resp.get("status") == "APPROVED":
             return await _execute_approved(cfg, guard, store, intent_id, op_json, resp)
         if resp.get("status") != "PENDING_HUMAN_APPROVAL":
@@ -450,7 +480,7 @@ async def _run_call(model: str, method: str, args: Any = None, kwargs: Any = Non
             if raw.level == RiskLevel.YELLOW and cfg.draft_max_amount is not None:
                 vals_list = _extract_write_dicts(norm_method, raw.sanitized_args, raw.sanitized_kwargs)
                 est_amt, uncertain = _estimate_create_amount_details(norm_model, vals_list)
-                if uncertain or (est_amt is not None and est_amt > cfg.draft_max_amount):
+                if uncertain or cfg.draft_max_amount == 0 or (est_amt is not None and est_amt > cfg.draft_max_amount):
                     sim_level = RiskLevel.RED.value
                     sim_reason = f"Draft total exceeds or cannot be verified against ODOO_DRAFT_MAX_AMOUNT ({cfg.draft_max_amount:.2f})."
             return _dumps(
@@ -712,7 +742,10 @@ async def odoo_approval_status(intent_id: str) -> str:
     if not valid_intent_id(intent_id):
         raise OdooSafeError("Invalid intent_id.")
     store = PendingStore(cfg.state_dir)
-    pending = store.load(intent_id)
+    try:
+        pending = store.load(intent_id, expected_scope=_tenant_scope(cfg))
+    except PendingStoreError as exc:
+        raise OdooSafeError(str(exc)) from exc
     if not pending:
         raise OdooSafeError("Unknown intent_id on this machine: only the client that proposed a change can execute it.")
     previous = store.result(intent_id)
@@ -737,7 +770,7 @@ async def odoo_pending_approvals() -> str:
     Useful when resuming in a new chat after a human approved an operation in Slack, Teams, Telegram, or web.
     """
     cfg = get_config()
-    items = PendingStore(cfg.state_dir).list_pending()
+    items = PendingStore(cfg.state_dir).list_pending(expected_scope=_tenant_scope(cfg))
     return _dumps(
         {
             "pending": items,

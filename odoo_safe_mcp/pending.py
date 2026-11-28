@@ -43,11 +43,17 @@ class PendingStore:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(payload)
 
-    def load(self, intent_id: str) -> Optional[Dict[str, Any]]:
+    def load(self, intent_id: str, expected_scope: Optional[str] = None) -> Optional[Dict[str, Any]]:
         path = self._path(intent_id, ".json")
         if not path.exists():
             return None
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        stored_scope = str(data.get("tenant_scope") or "")
+        if expected_scope and stored_scope and stored_scope != expected_scope:
+            raise PendingStoreError(
+                "This approval belongs to a different Odoo instance or database and cannot be executed here."
+            )
+        return data
 
     def claim(self, intent_id: str) -> None:
         """Mark as executed; raises if it was already claimed (replay protection)."""
@@ -71,7 +77,7 @@ class PendingStore:
         except ValueError:
             return {"status": "EXECUTED"}
 
-    def list_pending(self, limit: int = 20) -> List[Dict[str, Any]]:
+    def list_pending(self, limit: int = 20, expected_scope: Optional[str] = None) -> List[Dict[str, Any]]:
         """List locally proposed intents awaiting execution on this machine (newest first)."""
         if not self.dir.exists():
             return []
@@ -85,6 +91,9 @@ class PendingStore:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
+                continue
+            stored_scope = str(data.get("tenant_scope") or "")
+            if expected_scope and stored_scope and stored_scope != expected_scope:
                 continue
             items.append(
                 {

@@ -8,10 +8,12 @@ the agent writes, so a manipulated agent cannot hide what it is really asking fo
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
+from odoo_safe_mcp.config import sanitize_error
 from odoo_safe_mcp.odoo import OdooClient
-from odoo_safe_mcp.rules import redact_pii_output, redact_sensitive_output
+from odoo_safe_mcp.rules import redact_pii_output, redact_sensitive_output, scrub_pii_text
 
 MAX_RECORDS = 10
 MAX_CHANGES = 15
@@ -49,9 +51,27 @@ def _ids_from_args(args: List[Any]) -> List[int] | None:
     return None
 
 
+def _parse_finite_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        num = float(val)
+    elif isinstance(val, str):
+        raw = val.strip()
+        if not raw:
+            return None
+        try:
+            num = float(raw)
+        except ValueError:
+            return None
+    else:
+        return None
+    return num if math.isfinite(num) else None
+
+
 def _collect_missing_price_product_ids(model: str, vals_list: List[Any]) -> List[int]:
-    """Return product_id values from create lines that omitted price_unit so we can look up list_price."""
-    if model not in ("sale.order", "purchase.order", "account.move"):
+    """Return product_id values from sale.order create lines that omitted price_unit to look up list_price."""
+    if model != "sale.order":
         return []
     product_ids: List[int] = []
     for vals in vals_list:
@@ -78,7 +98,7 @@ def _estimate_create_amount_details(
 ) -> Tuple[Optional[float], bool]:
     """
     Estimate total monetary exposure from create payloads without trusting client-supplied amount_total
-    or allowing negative/cancelled lines to net down positive exposure.
+    or allowing negative/cancelled lines or mismatched qty fields (e.g. product_uom_qty=0 on purchase.order).
     Returns (estimated_amount, uncertain).
     """
     norm_model = (model or "").strip().lower()
@@ -94,57 +114,74 @@ def _estimate_create_amount_details(
             continue
         if norm_model == "crm.lead":
             rev = vals.get("expected_revenue")
-            if isinstance(rev, (int, float)) and not isinstance(rev, bool):
-                total += abs(float(rev))
-                found = True
+            if rev is not None and rev is not False and rev != "":
+                parsed_rev = _parse_finite_float(rev)
+                if parsed_rev is None:
+                    uncertain = True
+                else:
+                    total += abs(parsed_rev)
+                    found = True
             continue
 
         # Never trust vals['amount_total']: Odoo computes and ignores it on create().
-        record_has_lines = False
         for line_key in _AMOUNT_LINE_KEYS:
             lines = vals.get(line_key)
             if not isinstance(lines, (list, tuple)) or not lines:
                 continue
-            record_has_lines = True
             for cmd in lines:
                 if not (isinstance(cmd, (list, tuple)) and len(cmd) >= 3 and isinstance(cmd[2], dict)):
                     uncertain = True
                     continue
                 line = cmd[2]
-                qty_raw = (
-                    line.get("product_uom_qty")
-                    if line.get("product_uom_qty") is not None
-                    else line.get("product_qty")
-                    if line.get("product_qty") is not None
-                    else line.get("quantity", 1)
-                )
+                if norm_model == "purchase.order" and line.get("product_qty") is None and line.get("product_uom_qty") is not None:
+                    uncertain = True
+                if norm_model == "sale.order" and line.get("product_uom_qty") is None and line.get("product_qty") is not None:
+                    uncertain = True
+
+                present_qtys = [
+                    line[k] for k in ("product_uom_qty", "product_qty", "quantity")
+                    if k in line and line[k] is not None
+                ]
+                parsed_qtys: List[float] = []
+                qty_bad = False
+                for qv in present_qtys:
+                    pq = _parse_finite_float(qv)
+                    if pq is None:
+                        qty_bad = True
+                    else:
+                        parsed_qtys.append(abs(pq))
+                if qty_bad:
+                    uncertain = True
+                    continue
+                qty = max(parsed_qtys) if parsed_qtys else 1.0
+
                 price_raw = line.get("price_unit")
                 if price_raw is None:
                     pid = line.get("product_id")
-                    if isinstance(pid, int) and not isinstance(pid, bool) and pid in prices:
+                    if norm_model == "sale.order" and isinstance(pid, int) and not isinstance(pid, bool) and pid in prices:
                         price_raw = prices[pid]
-                    elif isinstance(line.get("debit"), (int, float)) or isinstance(line.get("credit"), (int, float)):
-                        debit = abs(float(line.get("debit") or 0.0))
-                        credit = abs(float(line.get("credit") or 0.0))
-                        total += max(debit, credit)
+                    elif line.get("debit") is not None or line.get("credit") is not None:
+                        debit_val = _parse_finite_float(line.get("debit") or 0.0)
+                        credit_val = _parse_finite_float(line.get("credit") or 0.0)
+                        if debit_val is None or credit_val is None:
+                            uncertain = True
+                            continue
+                        total += max(abs(debit_val), abs(credit_val))
                         found = True
                         continue
                     else:
                         uncertain = True
                         continue
-                discount_raw = line.get("discount", 0) or 0
-                try:
-                    qty = abs(float(qty_raw))
-                    price = abs(float(price_raw))
-                    discount = max(0.0, min(float(discount_raw), 100.0))
-                    total += qty * price * (1.0 - discount / 100.0)
-                    found = True
-                except (TypeError, ValueError):
+
+                price = _parse_finite_float(price_raw)
+                discount_val = _parse_finite_float(line.get("discount", 0) or 0)
+                if price is None or discount_val is None:
                     uncertain = True
                     continue
-        if norm_model == "account.move" and not record_has_lines:
-            # account.move without explicit lines might rely on defaults or later writes
-            pass
+                price = abs(price)
+                discount = max(0.0, min(discount_val, 100.0))
+                total += qty * price * (1.0 - discount / 100.0)
+                found = True
 
     return (round(total, 2) if found else None), uncertain
 
@@ -279,7 +316,8 @@ async def build_preview(
     try:
         sample = await odoo.execute(norm_model, "read", [ids[:AMOUNT_SAMPLE]], {"fields": read_fields})
     except Exception as exc:
-        preview["warnings"].append(f"No se pudieron leer los registros: {str(exc)[:120]}")
+        err_txt = sanitize_error(str(exc), odoo.cfg) if getattr(odoo, "cfg", None) is not None else scrub_pii_text(str(exc), pii_mode)
+        preview["warnings"].append(f"No se pudieron leer los registros: {err_txt[:120]}")
         return preview
 
     sample = redact_pii_output(redact_sensitive_output(sample or []), pii_mode)
@@ -305,11 +343,31 @@ async def build_preview(
         if len(write_vals) > MAX_CHANGES:
             preview["warnings"].append(f"Se muestran {MAX_CHANGES} de {len(write_vals)} campos modificados.")
         for name, after in list(write_vals.items())[:MAX_CHANGES]:
-            befores = {repr(r.get(name)) for r in sample[:5]} if name in read_fields else set()
+            befores = {repr(r.get(name)) for r in sample} if name in read_fields else set()
             before = sample[0].get(name) if len(befores) == 1 else ("(varios valores)" if befores else None)
             preview["changes"].append(
                 {"field": name, "label": (fields.get(name) or {}).get("string") or name, "before": _short(before), "after": _short(after)}
             )
+    elif norm_method in ("action_post", "action_confirm", "button_confirm") and norm_model in ("account.move", "sale.order", "purchase.order"):
+        line_field = "invoice_line_ids" if norm_model == "account.move" else "order_line"
+        line_model = "account.move.line" if norm_model == "account.move" else f"{norm_model}.line"
+        try:
+            parent_rows = await odoo.execute(norm_model, "read", [[ids[0]]], {"fields": [line_field]}) or []
+            line_ids = [x for x in (parent_rows[0].get(line_field) or []) if isinstance(x, int)][:5] if parent_rows else []
+            if line_ids:
+                line_qty_field = "quantity" if norm_model == "account.move" else ("product_qty" if norm_model == "purchase.order" else "product_uom_qty")
+                l_rows = await odoo.execute(line_model, "read", [line_ids], {"fields": ["name", line_qty_field, "price_unit", "price_subtotal"]}) or []
+                l_rows = redact_pii_output(redact_sensitive_output(l_rows), pii_mode)
+                parts = [
+                    f"{lr.get(line_qty_field, 1)}× {lr.get('name') or 'línea'} @ {lr.get('price_unit', '?')}"
+                    for lr in l_rows if isinstance(lr, dict)
+                ]
+                if parts:
+                    preview["changes"].append(
+                        {"field": line_field, "label": "Líneas", "before": None, "after": _short("; ".join(parts))}
+                    )
+        except Exception:
+            pass
     if norm_method == "unlink":
         preview["warnings"].append("El borrado es irreversible.")
     return preview

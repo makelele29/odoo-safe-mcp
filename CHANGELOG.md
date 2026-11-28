@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.1.2 — 2026-11-28
+
+### Security & Multi-Tenant Hardening (Phase 2)
+- **Threshold Anti-Bypass (`ODOO_DRAFT_MAX_AMOUNT`):** Fixed `purchase.order.line` quantity bypass (`product_qty` vs `product_uom_qty: 0`), handled string `crm.lead.expected_revenue`, and restricted missing-price `list_price` fallback strictly to `sale.order`.
+- **GDPR PII Shield (`mask`/`strict`) & Oracles:** Added traversal of Odoo 17+ `any` / `not any` domain operators, `read_group` / `formatted_read_group` `kwargs['fields']` + `alias:agg(field)` scanning, `name_search` PII probe detection, Many2one `[id, label]` and free-text (`note`, `comment`, `export_data`) scrubbing for emails, IBANs, DNIs/NIEs, and phones, and sanitized preview read errors.
+- **Multi-Client Isolation & CLI Onboarding:** Scoped `PendingStore` by `tenant_scope` (`ODOO_URL` + `ODOO_DB`), added `odoo-safe-mcp status`, `--name <alias>` multi-server support in `init` with per-client `ODOO_SAFE_STATE_DIR`, Odoo 18/19+ API key expiry checks in `doctor`, `copy`/`web_save` multi-company write checks, and `pii_mode` propagation to Guard intents.
+
 ## 3.1.1 — 2026-11-25
 
 ### Security Hardening

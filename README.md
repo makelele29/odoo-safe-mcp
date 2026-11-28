@@ -101,11 +101,11 @@ agents understand they failed.
 
 | Plan | Price | What you get |
 | :-- | :-- | :-- |
-| **Community** | Free (MIT) | Firewalled reads, secret redaction, dry-run simulation (`ODOO_DRY_RUN=true`) |
-| **Pro Guard** | €49 / month | Up to 5 databases, guarded drafts, human approvals on Slack/Teams/Telegram/web with previews, draft thresholds, audit log, kill-switch, AI Defender |
-| **Business** | €149 / month | Up to 10 databases, Microsoft Teams, your own Slack app (in-Slack buttons). Need more? Contact us |
+| **Community** | Free (MIT) | Firewalled reads, GDPR PII shield, multi-company lock, dry-run simulation (`ODOO_DRY_RUN=true`) |
+| **Pro Guard** | €49 / month | Up to 5 databases, guarded drafts with monetary thresholds, human approvals on Slack, Microsoft Teams, Telegram & Web (with 4-eyes PIN), AI Defender, audit log & CSV export, kill-switch |
+| **Partners & Enterprise** | €149 / month | Up to 25 partner / 10 multi-company databases, per-DB approval channel & threshold routing, per-DB kill-switch, financial bank/journal lock, custom Slack App (`Signing Secret`) |
 
-Get a licence at **[odoosafemcp.stream](https://odoosafemcp.stream/#pricing)**.
+Get a licence at **[odoosafemcp.stream](https://odoosafemcp.stream/#precios)**.
 
 ## Security & testing
 

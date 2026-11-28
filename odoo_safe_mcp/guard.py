@@ -77,6 +77,7 @@ class GuardClient:
             "op_sha256": sha256_hex(op_json),
             "preview": preview,
             "agent_justification": justification,
+            "pii_mode": self.cfg.pii_mode,
         }
         if require_approval_reason:
             payload["require_approval_reason"] = require_approval_reason

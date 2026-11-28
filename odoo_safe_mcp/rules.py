@@ -169,6 +169,10 @@ PII_FIELD_PATTERN = re.compile(
 
 _EMAIL_TEXT_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _IBAN_TEXT_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b")
+_DNI_CIF_TEXT_RE = re.compile(r"\b(?:ES[- ]?)?(?:\d{8}[A-Z]|[XYZ]\d{7}[A-Z]|[A-HJ-NP-SUVW]\d{7}[0-9A-J])\b")
+_PHONE_TEXT_RE = re.compile(
+    r"(?<!\w)(?:\+\d{1,3}[\s.-]?(?:\d[\s.-]?){6,12}\d|(?:[6789]\d{2}[\s.-]?\d{3}[\s.-]?\d{3}|[6789]\d[\s.-]?\d{2}[\s.-]?\d{2}[\s.-]?\d{2}))(?!\w)"
+)
 
 # Context keys a YELLOW create may carry. Anything else is dropped: keys such as
 # 'tracking_disable' or 'mail_notrack' would silence the audit trail in the Chatter.
@@ -398,25 +402,57 @@ def _is_sensitive_field(name: Any) -> bool:
     return clean in FORBIDDEN_SENSITIVE_FIELDS or bool(SENSITIVE_FIELD_PATTERN.search(clean))
 
 
+def _extract_field_candidates(expr: str) -> List[str]:
+    """Extract base field and aggregate inner expressions (e.g. 'x:sum(user_id.wage)' -> ['x', 'user_id.wage'])."""
+    candidates: List[str] = []
+    if not isinstance(expr, str):
+        return candidates
+    raw = expr.strip()
+    if not raw:
+        return candidates
+    parts = [raw]
+    if ":" in raw:
+        left, right = raw.split(":", 1)
+        parts = [left.strip(), right.strip()]
+    for part in parts:
+        if not part:
+            continue
+        if "(" in part and ")" in part:
+            lpar = part.find("(")
+            rpar = part.rfind(")")
+            inner = part[lpar + 1 : rpar].strip()
+            if inner:
+                candidates.extend(_extract_field_candidates(inner))
+            prefix = part[:lpar].strip()
+            if prefix:
+                candidates.append(prefix)
+        else:
+            candidates.append(part)
+    return [c for c in candidates if c]
+
+
 def _has_sensitive_field_path(path: Any) -> Optional[str]:
     """Return the first sensitive dotted field segment in a field expression (e.g. 'user_ids.oauth_access_token')."""
     if not isinstance(path, str):
         return None
-    base = path.split(":", 1)[0].strip()
-    if not base:
-        return None
-    for part in base.split("."):
-        if _is_sensitive_field(part):
-            return base
+    for candidate in _extract_field_candidates(path):
+        for part in candidate.split("."):
+            if _is_sensitive_field(part):
+                return candidate
     return None
 
 
 def _domain_has_sensitive_path(domain: Any) -> Optional[str]:
-    """Inspect an Odoo domain tree for any leaf referencing a sensitive credential field."""
+    """Inspect an Odoo domain tree for any leaf (including Odoo 17+ any / not any) referencing a credential field."""
     if not isinstance(domain, (list, tuple)):
         return None
     if len(domain) == 3 and isinstance(domain[0], str) and domain[0] not in ("&", "|", "!"):
-        return _has_sensitive_field_path(domain[0])
+        hit = _has_sensitive_field_path(domain[0])
+        if hit:
+            return hit
+        if isinstance(domain[1], str) and domain[1].strip().lower() in ("any", "not any", "any!", "not any!") and isinstance(domain[2], (list, tuple)):
+            return _domain_has_sensitive_path(domain[2])
+        return None
     for item in domain:
         if isinstance(item, (list, tuple)):
             hit = _domain_has_sensitive_path(item)
@@ -425,9 +461,13 @@ def _domain_has_sensitive_path(domain: Any) -> Optional[str]:
     return None
 
 
-def _iter_oracle_fields_and_domains(method: str, args: List[Any], kwargs: Dict[str, Any]):
-    """Yield (kind, value) pairs covering domain, groupby, aggregates, and order across positional & keyword args."""
+def _iter_oracle_fields_and_domains(method: str, args: List[Any], kwargs: Dict[str, Any], *, include_all_rg_fields: bool = False):
+    """Yield (kind, value) pairs covering domain, fields, groupby, aggregates, and order across positional & keyword args."""
     if method == "name_search":
+        if args and isinstance(args[0], str):
+            yield ("name_term", args[0])
+        if isinstance(kwargs.get("name"), str):
+            yield ("name_term", kwargs.get("name"))
         if len(args) > 1 and isinstance(args[1], (list, tuple)):
             yield ("domain", args[1])
         if "args" in kwargs:
@@ -450,6 +490,14 @@ def _iter_oracle_fields_and_domains(method: str, args: List[Any], kwargs: Dict[s
                     yield ("field", item)
         if len(args) > 5 and isinstance(args[5], str):
             yield ("order", args[5])
+        kw_fields = kwargs.get("fields")
+        if isinstance(kw_fields, str):
+            if include_all_rg_fields or "(" in kw_fields:
+                yield ("field", kw_fields)
+        elif isinstance(kw_fields, (list, tuple)):
+            for item in kw_fields:
+                if include_all_rg_fields or (isinstance(item, str) and "(" in item):
+                    yield ("field", item)
 
     if method == "search" and len(args) > 3 and isinstance(args[3], str):
         yield ("order", args[3])
@@ -475,8 +523,11 @@ def _find_oracle_by_predicate(
     args: List[Any],
     kwargs: Dict[str, Any],
     path_checker,
+    *,
+    check_pii_name_term: bool = False,
+    include_all_rg_fields: bool = False,
 ) -> Optional[str]:
-    for kind, value in _iter_oracle_fields_and_domains(method, args, kwargs):
+    for kind, value in _iter_oracle_fields_and_domains(method, args, kwargs, include_all_rg_fields=include_all_rg_fields):
         if kind == "domain":
             hit = _domain_matches_path(value, path_checker)
             if hit:
@@ -491,6 +542,16 @@ def _find_oracle_by_predicate(
                 hit = path_checker(col)
                 if hit:
                     return hit
+        elif kind == "name_term" and check_pii_name_term and isinstance(value, str):
+            term = value.strip()
+            if term and (
+                _EMAIL_TEXT_RE.search(term)
+                or _IBAN_TEXT_RE.search(term)
+                or _DNI_CIF_TEXT_RE.search(term)
+                or _PHONE_TEXT_RE.search(term)
+                or re.search(r"\d{7,}", term)
+            ):
+                return "name_search_pii_term"
     return None
 
 
@@ -498,7 +559,12 @@ def _domain_matches_path(domain: Any, path_checker) -> Optional[str]:
     if not isinstance(domain, (list, tuple)):
         return None
     if len(domain) == 3 and isinstance(domain[0], str) and domain[0] not in ("&", "|", "!"):
-        return path_checker(domain[0])
+        hit = path_checker(domain[0])
+        if hit:
+            return hit
+        if isinstance(domain[1], str) and domain[1].strip().lower() in ("any", "not any", "any!", "not any!") and isinstance(domain[2], (list, tuple)):
+            return _domain_matches_path(domain[2], path_checker)
+        return None
     for item in domain:
         if isinstance(item, (list, tuple)):
             hit = _domain_matches_path(item, path_checker)
@@ -526,13 +592,13 @@ def _sanitize_green_read_args(method: str, args: List[Any]) -> List[Any]:
 
 
 def _sanitize_green_read_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Any]:
-    """Strip any forbidden credential fields from 'fields' parameter in read/search_read."""
+    """Strip any forbidden credential fields from 'fields' parameter in read/search_read/read_group."""
     new_kwargs = copy.deepcopy(kwargs)
     fields_param = new_kwargs.get("fields")
     if isinstance(fields_param, list):
         new_kwargs["fields"] = [
             f for f in fields_param
-            if isinstance(f, str) and not _is_sensitive_field(f.split(":")[0]) and not _has_sensitive_field_path(f)
+            if isinstance(f, str) and not _has_sensitive_field_path(f)
         ]
     return new_kwargs
 
@@ -550,7 +616,7 @@ def redact_sensitive_output(result: Any) -> Any:
         out: Dict[str, Any] = {}
         for key, value in result.items():
             key_str = str(key)
-            if _is_sensitive_field(key_str.split(":")[0]):
+            if _has_sensitive_field_path(key_str):
                 out[key] = REDACTED_VALUE
             elif key_str == "__domain" and _domain_has_sensitive_path(value):
                 out[key] = REDACTED_VALUE
@@ -568,15 +634,13 @@ def _is_pii_field(name: Any) -> bool:
 
 
 def _has_pii_field_path(path: Any) -> Optional[str]:
-    """Return the first PII dotted field segment in a field expression (e.g. 'partner_id.vat')."""
+    """Return the first PII dotted field segment in a field expression (e.g. 'partner_id.vat' or 'x:sum(wage)')."""
     if not isinstance(path, str):
         return None
-    base = path.split(":", 1)[0].strip()
-    if not base:
-        return None
-    for part in base.split("."):
-        if _is_pii_field(part):
-            return base
+    for candidate in _extract_field_candidates(path):
+        for part in candidate.split("."):
+            if _is_pii_field(part):
+                return candidate
     return None
 
 
@@ -586,11 +650,13 @@ def _domain_has_pii_path(domain: Any) -> Optional[str]:
 
 def find_pii_read_oracle(method: str, args: List[Any], kwargs: Dict[str, Any]) -> Optional[str]:
     """Detect domain, groupby, or order clauses targeting GDPR PII fields."""
-    return _find_oracle_by_predicate(method, args, kwargs, _has_pii_field_path)
+    return _find_oracle_by_predicate(
+        method, args, kwargs, _has_pii_field_path, check_pii_name_term=True, include_all_rg_fields=True
+    )
 
 
 def scrub_pii_text(text: str, mode: str = "strict") -> str:
-    """Redact or mask raw emails and IBANs inside free-form text (e.g. display_name, error strings)."""
+    """Redact or mask raw emails, IBANs, DNIs/NIEs/CIFs and phone numbers inside free-form text."""
     norm_mode = (mode or "off").strip().lower()
     if norm_mode not in ("mask", "strict") or not isinstance(text, str) or not text:
         return text
@@ -609,8 +675,18 @@ def scrub_pii_text(text: str, mode: str = "strict") -> str:
         compact = s.replace(" ", "")
         return f"{compact[:2]}{'*' * min(8, max(2, len(compact) - 4))}{compact[-2:]}"
 
-    out = _EMAIL_TEXT_RE.sub(_repl_email, text)
-    return _IBAN_TEXT_RE.sub(_repl_iban, out)
+    def _repl_id_or_phone(m: re.Match) -> str:
+        if norm_mode == "strict":
+            return PII_REDACTED_VALUE
+        s = m.group(0).strip()
+        if len(s) >= 6:
+            return f"{s[:2]}{'*' * min(6, len(s) - 4)}{s[-2:]}"
+        return PII_MASKED_VALUE
+
+    out = _IBAN_TEXT_RE.sub(_repl_iban, text)
+    out = _EMAIL_TEXT_RE.sub(_repl_email, out)
+    out = _DNI_CIF_TEXT_RE.sub(_repl_id_or_phone, out)
+    return _PHONE_TEXT_RE.sub(_repl_id_or_phone, out)
 
 
 def _mask_pii_value(value: Any, mode: str) -> Any:
@@ -668,7 +744,16 @@ def redact_pii_output(result: Any, mode: str = "off") -> Any:
                 out[key] = _mask_pii_value(value, norm_mode)
             elif key_str == "__domain" and _domain_has_pii_path(value):
                 out[key] = PII_REDACTED_VALUE if norm_mode == "strict" else PII_MASKED_VALUE
-            elif key_str in ("display_name", "name") and isinstance(value, str):
+            elif (
+                isinstance(value, (list, tuple))
+                and len(value) == 2
+                and isinstance(value[0], int)
+                and not isinstance(value[0], bool)
+                and isinstance(value[1], str)
+            ):
+                scrubbed = scrub_pii_text(value[1], norm_mode)
+                out[key] = [value[0], scrubbed] if isinstance(value, list) else (value[0], scrubbed)
+            elif isinstance(value, str):
                 out[key] = scrub_pii_text(value, norm_mode)
             else:
                 out[key] = redact_pii_output(value, norm_mode)

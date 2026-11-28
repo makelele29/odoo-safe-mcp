@@ -7,12 +7,12 @@
     "url": "https://github.com/makelele29/odoo-safe-mcp",
     "source": "github"
   },
-  "version": "3.1.1",
+  "version": "3.1.2",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "odoo-safe-mcp",
-      "version": "3.1.1",
+      "version": "3.1.2",
       "transport": {
         "type": "stdio"
       },
