@@ -15,8 +15,9 @@ will change.** Your Odoo credentials never leave your machine.
 
 ## Why
 
-Odoo 20 ships its own MCP server, and there are several community ones. They connect AI to your ERP;
-none of them answers **"who approves what the AI does?"**. An API key that can read quotes can also
+Odoo 20 ships its own MCP server, and there are several community ones. Most of them connect AI to your
+ERP and, at best, ask the same person who is chatting with the AI to click "confirm". Odoo Safe MCP answers
+a different question: **"who *else* approves what the AI does, seeing exactly what will change?"**. An API key that can read quotes can also
 `unlink` customers or `action_post` invoices to the tax authority. One hallucination or one
 prompt-injected email is enough.
 
@@ -46,19 +47,36 @@ AI agent ──MCP──► odoo-safe-mcp (your machine, holds the Odoo API key)
 A compromised cloud cannot make your machine run anything it did not propose itself. No tunnels: it
 works with Odoo Online (**Custom plan**, which enables external API access), Odoo.sh and on-premise.
 
-## Quickstart (3 minutes)
+## Quickstart (about 10 minutes)
+
+> Odoo Online needs the **Custom** plan (the Standard plan has no external API access). Odoo.sh and on-premise work on any edition.
 
 1. In Odoo, create a user for the AI (e.g. `ai-bot`, **with an email**) with only the business rights it
-   needs, and generate an API key for it (*Preferences → Account Security*).
-2. Run the guided setup — it checks the connection and permissions and writes the Claude Desktop / Cursor config (automatically falling back to `pip` / `python -m odoo_safe_mcp.cli` if `uvx` is not installed):
+   needs, and generate an API key for it (*Preferences → Account Security*). Have at hand: the Odoo URL
+   (just `https://mycompany.odoo.com`, without `/web#...`), the database name, the bot login and the key.
+2. Run the guided setup — it checks the connection and permissions and writes the Claude Desktop / Cursor
+   config (it keeps your other MCP servers and makes a backup first).
+
+   **macOS / Linux** (with [uv](https://docs.astral.sh/uv/)):
 
    ```bash
    uvx odoo-safe-mcp init
-   # or with pip:
-   pip install odoo-safe-mcp && odoo-safe-mcp init
    ```
 
-3. Restart your AI client and ask *"How many open quotations do we have?"*
+   **Windows (PowerShell)** — no uv needed, only Python 3.10+:
+
+   ```powershell
+   py -m pip install --user odoo-safe-mcp
+   py -m odoo_safe_mcp init
+   ```
+
+   (Prefer uv on Windows too? `winget install astral-sh.uv`, open a new terminal, then `uvx odoo-safe-mcp init`.)
+
+3. Restart your AI client completely and ask *"How many open quotations do we have?"*
+
+Something wrong? `py -m odoo_safe_mcp doctor` (or `uvx odoo-safe-mcp doctor`) checks URL, database, key,
+permissions and settings, and tells you what to fix. It reads the same `ODOO_*` variables as the server, so
+set them in the terminal first, e.g. in PowerShell: `$env:ODOO_URL="https://mycompany.odoo.com"`.
 
 Manual configuration (`claude_desktop_config.json` or `.cursor/mcp.json`):
 
@@ -67,7 +85,7 @@ Manual configuration (`claude_desktop_config.json` or `.cursor/mcp.json`):
   "mcpServers": {
     "odoo": {
       "command": "uvx",
-      "args": ["odoo-safe-mcp@3.1.1"],
+      "args": ["odoo-safe-mcp@3.1.2"],
       "env": {
         "ODOO_URL": "https://your-company.odoo.com",
         "ODOO_DB": "your-database",
@@ -102,10 +120,10 @@ agents understand they failed.
 | Plan | Price | What you get |
 | :-- | :-- | :-- |
 | **Community** | Free (MIT) | Firewalled reads, GDPR PII shield, multi-company lock, dry-run simulation (`ODOO_DRY_RUN=true`) |
-| **Pro Guard** | €49 / month | Up to 5 databases, guarded drafts with monetary thresholds, human approvals on Slack, Microsoft Teams, Telegram & Web (with 4-eyes PIN), AI Defender, audit log & CSV export, kill-switch |
-| **Partners & Enterprise** | €149 / month | Up to 25 partner / 10 multi-company databases, per-DB approval channel & threshold routing, per-DB kill-switch, financial bank/journal lock, custom Slack App (`Signing Secret`) |
+| **Pro Guard** *(coming soon — [waitlist](https://odoosafemcp.stream/en/#pricing))* | €49 / month | Up to 5 databases, guarded drafts with monetary thresholds, human approvals on Slack, Microsoft Teams, Telegram & Web (with 4-eyes PIN), AI Defender, audit log & CSV export, kill-switch |
+| **Partners & Enterprise** *(coming soon)* | €149 / month | Up to 10 databases (expandable), per-DB approval channel & threshold routing, per-DB kill-switch, financial bank/journal lock, custom Slack App (`Signing Secret`) |
 
-Get a licence at **[odoosafemcp.stream](https://odoosafemcp.stream/#precios)**.
+Paid plans are opening soon: join the waitlist at **[odoosafemcp.stream](https://odoosafemcp.stream/en/#pricing)**. The Community edition is free and fully usable today.
 
 ## Security & testing
 

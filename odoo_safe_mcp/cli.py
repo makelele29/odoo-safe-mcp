@@ -13,6 +13,7 @@ import asyncio
 import getpass
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -24,7 +25,7 @@ from urllib.parse import urlparse, urlunparse
 from dotenv import load_dotenv
 
 from odoo_safe_mcp import __version__
-from odoo_safe_mcp.config import Config, get_config, localhost_warning, sanitize_error
+from odoo_safe_mcp.config import Config, bool_flag_was_coerced, get_config, localhost_warning, pii_mode_was_coerced, sanitize_error
 from odoo_safe_mcp.guard import GuardClient
 from odoo_safe_mcp.odoo import OdooClient, open_client
 from odoo_safe_mcp.trust import trusted_keys
@@ -147,9 +148,23 @@ async def run_doctor(cfg: Config) -> int:
 
         if cfg.dry_run:
             report(OK, "Dry-run active: writes are simulated, Odoo is never modified")
-        if cfg.pii_mode != "off":
+        if pii_mode_was_coerced(os.getenv("ODOO_PII_MODE", "")):
+            report(
+                WARN,
+                f"ODOO_PII_MODE={os.getenv('ODOO_PII_MODE', '')!r} is not off|mask|strict: the shield runs in "
+                f"'{cfg.pii_mode}' (fail-closed). Fix the value to silence this warning.",
+            )
+        elif cfg.pii_mode != "off":
             report(OK, f"GDPR PII shield: {cfg.pii_mode}")
-        if cfg.allowed_company_ids:
+        if bool_flag_was_coerced(os.getenv("ODOO_DRY_RUN", "")):
+            report(WARN, f"ODOO_DRY_RUN={os.getenv('ODOO_DRY_RUN', '')!r} is not true/false: dry-run stays ON (fail-closed).")
+        if cfg.allowed_company_ids == (-1,):
+            report(
+                FAIL,
+                f"ODOO_ALLOWED_COMPANY_IDS={os.getenv('ODOO_ALLOWED_COMPANY_IDS', '')!r} has no valid company id: every call "
+                "will be refused (fail-closed). Use numeric ids, e.g. ODOO_ALLOWED_COMPANY_IDS=1,3",
+            )
+        elif cfg.allowed_company_ids:
             report(OK, f"Multi-company lock: allowed_company_ids={list(cfg.allowed_company_ids)}")
         if cfg.draft_max_amount is not None:
             report(OK, f"Draft threshold: drafts > {cfg.draft_max_amount:.2f} escalate for approval")
@@ -223,9 +238,37 @@ def server_entry(env: Dict[str, str]) -> Dict[str, Any]:
 def merge_mcp_config(existing: Dict[str, Any], name: str, entry: Dict[str, Any]) -> Dict[str, Any]:
     merged = dict(existing or {})
     servers = dict(merged.get("mcpServers") or {})
+    previous = servers.get(name)
+    if isinstance(previous, dict) and isinstance(previous.get("env"), dict) and isinstance(entry.get("env"), dict):
+        # Re-running init (e.g. to rotate the API key) must not silently drop extra settings such as
+        # ODOO_PII_MODE=strict or ODOO_DRAFT_MAX_AMOUNT: keep them, the new answers win.
+        entry = {**entry, "env": {**previous["env"], **{k: v for k, v in entry["env"].items() if v != "" or k not in previous["env"]}}}
     servers[name] = entry
     merged["mcpServers"] = servers
     return merged
+
+
+class ClientConfigError(ValueError):
+    pass
+
+
+def _load_client_json(path: Path) -> Dict[str, Any]:
+    """Read an MCP client config written by Notepad / PowerShell (UTF-8 BOM) or with // comments and trailing commas."""
+    text = path.read_text(encoding="utf-8-sig")
+    if not text.strip():
+        return {}
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        stripped = re.sub(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*[\s\S]*?\*/', lambda m: m.group(1) or "", text)
+        stripped = re.sub(r",(\s*[}\]])", r"\1", stripped)
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ClientConfigError(f"{path} is not valid JSON (line {exc.lineno}): fix or rename it, then run init again.") from exc
+    if not isinstance(data, dict):
+        raise ClientConfigError(f"{path} does not contain a JSON object.")
+    return data
 
 
 def write_client_config(path: Path, name: str, entry: Dict[str, Any]) -> Optional[Path]:
@@ -233,7 +276,7 @@ def write_client_config(path: Path, name: str, entry: Dict[str, Any]) -> Optiona
     existing: Dict[str, Any] = {}
     backup = None
     if path.exists():
-        existing = json.loads(path.read_text(encoding="utf-8") or "{}")
+        existing = _load_client_json(path)
         backup = path.with_name(f"{path.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
         shutil.copy2(path, backup)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -299,7 +342,11 @@ def run_init(
     _print("")
     for client, path in client_config_paths().items():
         if ask(f"Add '{chosen_name}' to {client} ({path})? [Y/n] ").strip().lower() in ("", "y", "yes", "s", "si", "sí"):
-            backup = write_client_config(path, chosen_name, entry)
+            try:
+                backup = write_client_config(path, chosen_name, entry)
+            except (ClientConfigError, OSError) as exc:
+                _print(f"{FAIL} {client} not configured: {exc}")
+                continue
             _print(f"{OK} {client} configured ({chosen_name})" + (f" (backup: {backup.name})" if backup else ""))
     _print("\nRestart your AI client and ask: \"How many customers do we have in Odoo?\"")
     return 0

@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased (3.1.3) — findings of the agent test bench on a real Odoo 18
+
+### Security & GDPR PII shield
+- **Draft threshold bypass:** a negative line discount (e.g. `discount: -9900`, which Odoo turns into ×100) was clamped to 0 % and let an inflated draft slip under `ODOO_DRAFT_MAX_AMOUNT`. Out-of-range discounts now make the estimate uncertain → human approval (fail-closed).
+- **PII via display context:** reads with the PII shield on keep only `lang`, `tz`, `active_test`, `bin_size`, `allowed_company_ids` in `context`; `show_vat` / `show_address` / `show_email` no longer turn `display_name` into VAT + full address.
+- **PII via name_search oracles:** with the shield on, `display_name` filters, `like` filters on partner relations (`partner_id ilike 'x'`) and `name_search` on partners / bank accounts / users are blocked (they also match email, VAT and IBAN). Filtering on the plain name (`partner_id.name ilike 'Acme'`) still works.
+- **Bank accounts:** `res.partner.bank.display_name` (it is the account number) and `partner_bank_id` labels are masked; free-text scrubbing now also catches long digit runs (non-IBAN accounts, US phones, `BANK134567890`).
+- **More derived PII fields:** `contact_address_inline` (and every `contact_address*`), `phone_mobile_search`, `email_domain_criterion`, `login`.
+- **Fail-closed settings:** an unknown `ODOO_PII_MODE` (e.g. `masked`, `on`) now means `strict`, an unknown `ODOO_DRY_RUN` keeps dry-run on, and `doctor` warns; an invalid `ODOO_ALLOWED_COMPANY_IDS` is reported as a failure instead of a green check.
+
+### For the AI agent (correct answers, fewer loops)
+- `odoo_search` no longer truncates silently: when the page is full it returns `total`, `has_more` and `next_offset`.
+- `odoo_aggregate` accepts `orderby` (correct "top N") and drops the bulky per-group `__domain`.
+- `odoo_read` uses the same lightweight field profile as `odoo_search` by default (`all_fields=True` for everything).
+- `odoo_list_models` probes models in parallel (was 45–120 s on slow servers) and understands labels in EN/ES/FR/DE ("invoice", "factura").
+- Domains sent as Python literals (`"[('state','=','sale')]"`) are accepted (parsed as literals only).
+- The Community-edition refusal now says the change was **not executed**, tells the assistant not to retry with other methods and to describe the change to the user instead.
+
+### Onboarding
+- `init` reads client configs with a UTF-8 BOM, `//` comments or trailing commas, reports a broken file instead of crashing, and keeps extra settings (`ODOO_PII_MODE`, thresholds, licence) when re-run to rotate a key.
+- README quickstart with working Windows (PowerShell, no uv) steps and an honest time estimate.
+
 ## 3.1.2 — 2026-11-28
 
 ### Security & Multi-Tenant Hardening (Phase 2)

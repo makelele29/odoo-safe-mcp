@@ -142,7 +142,11 @@ class TestContextEfficiencyAndTools:
 
             await odoo_read("res.partner", [1])
             kwargs_read = mock_exec.call_args.args[4]
-            assert kwargs_read["context"] == {"bin_size": True}
+            assert kwargs_read["fields"] == DEFAULT_FIELD_PROFILES["res.partner"]
+
+            await odoo_read("res.partner", [1], all_fields=True)
+            kwargs_read_all = mock_exec.call_args.args[4]
+            assert kwargs_read_all["context"] == {"bin_size": True}
 
     async def test_output_exceeding_60kb_is_truncated_with_envelope(self, monkeypatch):
         monkeypatch.setenv("ODOO_URL", "https://example.odoo.com")

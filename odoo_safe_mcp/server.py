@@ -9,6 +9,7 @@ locally with the user's own credentials, which never leave the machine.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import html
 import json
@@ -27,7 +28,10 @@ from odoo_safe_mcp.rules import (
     _is_sensitive_field,
     evaluate_odoo_call,
     evaluate_rule,
+    find_pii_name_search_oracle,
     find_pii_read_oracle,
+    redact_pii_display_names,
+    strip_unsafe_read_context,
     redact_pii_output,
     redact_sensitive_output,
     scrub_pii_text,
@@ -36,9 +40,11 @@ from odoo_safe_mcp.trust import DecisionError, sha256_hex, verify_decision
 
 INSTRUCTIONS = (
     "Secure gateway to Odoo ERP. Prefer odoo_search / odoo_read / odoo_count / odoo_aggregate for questions and "
-    "odoo_describe_model(model, search=...) before writing (especially to find x_* Studio fields). Writes go through "
-    "odoo_execute_kw: drafts may run immediately, critical operations wait for human approval (check pending items "
-    "anytime with odoo_pending_approvals and execute them with odoo_approval_status). Always pass a short, honest "
+    "odoo_describe_model(model, search=...) before writing (especially to find x_* Studio fields). Results of "
+    "odoo_search that say has_more=true are partial: use odoo_count/odoo_aggregate for totals. Writes go through "
+    "odoo_execute_kw and only exist with a Pro licence: drafts may run immediately, critical operations wait for human "
+    "approval (odoo_pending_approvals / odoo_approval_status). Without a licence the server is read-only: if a change "
+    "is refused, do not retry other methods; describe the change to the user instead. Always pass a short, honest "
     "'justification' for writes: the approver sees it next to the real change."
 )
 
@@ -113,8 +119,30 @@ def _normalize_list(val: Any) -> List[Any]:
             if isinstance(parsed, list):
                 return parsed
         except Exception:
+            parsed = _python_literal(val)
+            if isinstance(parsed, list):
+                return parsed
             return [val]
     return [val]
+
+
+def _python_literal(text: str) -> Any:
+    """Parse a Python literal domain such as "[('state','=','sale')]" (literals only, never code)."""
+    if len(text) > 20_000:
+        return None
+    try:
+        value = ast.literal_eval(text)
+    except Exception:
+        return None
+
+    def _lists(v: Any) -> Any:
+        if isinstance(v, (list, tuple)):
+            return [_lists(x) for x in v]
+        if isinstance(v, dict):
+            return {k: _lists(x) for k, x in v.items()}
+        return v
+
+    return _lists(value)
 
 
 def _normalize_dict(val: Any) -> Dict[str, Any]:
@@ -510,6 +538,14 @@ async def _run_call(model: str, method: str, args: Any = None, kwargs: Any = Non
             raise OdooSafeError(
                 f"⛔ GDPR PII SHIELD ({cfg.pii_mode}): Filtering, grouping, or ordering by PII field '{pii_hit}' is blocked."
             )
+        name_hit = find_pii_name_search_oracle(norm_model, norm_method, eval_res.sanitized_args, eval_res.sanitized_kwargs)
+        if name_hit:
+            raise OdooSafeError(
+                f"⛔ GDPR PII SHIELD ({cfg.pii_mode}): text search on '{name_hit}' also matches emails, tax ids and "
+                "bank accounts, so it is blocked. Filter on the plain name instead, e.g. "
+                "['partner_id.name', 'ilike', 'Acme'] or ['name', 'ilike', 'Acme']."
+            )
+        eval_res.sanitized_kwargs = strip_unsafe_read_context(eval_res.sanitized_kwargs)
     _check_company_write_lock(cfg, norm_model, norm_method, eval_res.sanitized_args, eval_res.sanitized_kwargs)
     if not cfg.has_credentials:
         raise OdooSafeError(MISSING_CREDENTIALS)
@@ -519,7 +555,9 @@ async def _run_call(model: str, method: str, args: Any = None, kwargs: Any = Non
             result = await _execute_local_odoo(cfg, norm_model, norm_method, eval_res.sanitized_args, eval_res.sanitized_kwargs)
         except Exception as exc:
             raise OdooSafeError(f"❌ Error querying Odoo: {sanitize_error(str(exc), cfg)}") from exc
-        return redact_pii_output(redact_sensitive_output(result), cfg.pii_mode)
+        return redact_pii_display_names(
+            redact_pii_output(redact_sensitive_output(result), cfg.pii_mode), norm_model, cfg.pii_mode
+        )
 
     if eval_res.requires_guard_proxy:
         try:
@@ -592,14 +630,61 @@ async def odoo_search(
         except Exception:
             fallback_kwargs["context"] = {"bin_size": True}
         result = await _run_call(model, "search_read", [_normalize_list(domain)], fallback_kwargs)
-    return _dumps_bounded(_compact(result))
+    page = _compact(result)
+    if isinstance(page, list) and len(page) >= kwargs["limit"]:
+        # The page is full: tell the LLM there may be more instead of letting it answer "you have 20".
+        total: Any = None
+        try:
+            total = await _run_call(model, "search_count", [_normalize_list(domain)])
+        except OdooSafeError:
+            total = None
+        if not isinstance(total, int) or total > kwargs["offset"] + len(page):
+            hint = (
+                "Only part of the matching records is shown. Use odoo_count / odoo_aggregate for totals, "
+                "or call again with offset=next_offset (limit up to 200)."
+            )
+            bounded = _dumps_bounded(page)
+            envelope = json.loads(bounded)
+            if isinstance(envelope, dict) and envelope.get("_truncated"):
+                # Also cut by the 60 KB budget: keep that envelope and add the pagination facts to it.
+                envelope.update({"total": total if isinstance(total, int) else None, "has_more": True,
+                                 "next_offset": kwargs["offset"] + envelope.get("_returned", 0)})
+                return json.dumps(envelope, separators=(",", ":"), default=str, ensure_ascii=False)
+            return _dumps_bounded(
+                {
+                    "records": page,
+                    "returned": len(page),
+                    "total": total if isinstance(total, int) else "unknown (more than returned)",
+                    "has_more": True,
+                    "next_offset": kwargs["offset"] + len(page),
+                    "_hint": hint,
+                }
+            )
+    return _dumps_bounded(page)
 
 
 @_tool(READ_ONLY)
-async def odoo_read(model: str, ids: List[int], fields: Optional[List[str]] = None) -> str:
-    """Read specific Odoo records by id. Read-only."""
-    kwargs: Dict[str, Any] = {"fields": fields} if fields else {"context": {"bin_size": True}}
-    return _dumps_bounded(_compact(await _run_call(model, "read", [ids[:200]], kwargs)))
+async def odoo_read(model: str, ids: List[int], fields: Optional[List[str]] = None, all_fields: bool = False) -> str:
+    """
+    Read specific Odoo records by id. Read-only.
+
+    Without `fields`, common models return the same lightweight profile as odoo_search; pass `fields`
+    (see odoo_describe_model) or all_fields=True when you really need everything.
+    """
+    norm_model = (model or "").strip().lower()
+    if fields:
+        kwargs: Dict[str, Any] = {"fields": fields}
+    elif not all_fields and norm_model in DEFAULT_FIELD_PROFILES:
+        kwargs = {"fields": list(DEFAULT_FIELD_PROFILES[norm_model])}
+    else:
+        kwargs = {"context": {"bin_size": True}}
+    try:
+        result = await _run_call(model, "read", [ids[:200]], kwargs)
+    except OdooSafeError as exc:
+        if fields or all_fields or norm_model not in DEFAULT_FIELD_PROFILES or "invalid field" not in str(exc).lower():
+            raise
+        result = await _run_call(model, "read", [ids[:200]], {"context": {"bin_size": True}})
+    return _dumps_bounded(_compact(result))
 
 
 @_tool(READ_ONLY)
@@ -615,16 +700,25 @@ async def odoo_aggregate(
     fields: Optional[List[str]] = None,
     domain: Optional[Union[List[Any], str]] = None,
     limit: Optional[int] = None,
+    orderby: Optional[str] = None,
 ) -> str:
     """
     Aggregate records (read_group): totals and counts grouped by fields. Read-only.
 
-    Example: model='sale.order', groupby=['state'], fields=['amount_total:sum'].
+    Example: model='sale.order', groupby=['partner_id'], fields=['amount_total:sum'], orderby='amount_total desc', limit=5
+    gives the top 5 customers. Always pass `orderby` together with `limit`, otherwise the groups are cut in an
+    arbitrary order.
     """
     kwargs: Dict[str, Any] = {"domain": _normalize_list(domain), "fields": fields or [], "groupby": groupby, "lazy": False}
     if limit:
         kwargs["limit"] = int(limit)
-    return _dumps_bounded(_compact(await _run_call(model, "read_group", [], kwargs)))
+    if orderby:
+        kwargs["orderby"] = orderby
+    groups = _compact(await _run_call(model, "read_group", [], kwargs))
+    if isinstance(groups, list):
+        # '__domain' repeats the whole filter in every group: it only bloats the LLM context.
+        groups = [{k: v for k, v in g.items() if k != "__domain"} if isinstance(g, dict) else g for g in groups]
+    return _dumps_bounded(groups)
 
 
 @_tool(READ_ONLY)
@@ -673,16 +767,66 @@ COMMON_MODELS = [
 ]
 _ACCESSIBLE_MODELS: Dict[tuple, List[str]] = {}
 
+# Human labels + synonyms (EN/ES/FR/DE) so "invoice", "factura" or "contacto" find the right model.
+MODEL_LABELS: Dict[str, str] = {
+    "res.partner": "Contacts / customers / suppliers (contactos, clientes, proveedores, kunden, fournisseurs)",
+    "res.company": "Companies (empresas, sociétés)",
+    "res.currency": "Currencies (monedas)",
+    "product.product": "Products / variants (productos, artikel)",
+    "product.template": "Product templates (plantillas de producto)",
+    "product.category": "Product categories (categorías)",
+    "crm.lead": "CRM leads & opportunities (oportunidades, pipeline)",
+    "crm.stage": "CRM stages (etapas)",
+    "sale.order": "Sales orders & quotations (pedidos de venta, presupuestos, devis, angebote)",
+    "sale.order.line": "Sales order lines (líneas de venta)",
+    "purchase.order": "Purchase orders / RFQs (pedidos de compra, achats, bestellungen)",
+    "purchase.order.line": "Purchase order lines (líneas de compra)",
+    "account.move": "Invoices, bills, credit notes & journal entries (facturas, factures, rechnungen, asientos)",
+    "account.move.line": "Journal items / invoice lines (apuntes, líneas de factura)",
+    "account.payment": "Payments (pagos, paiements, zahlungen)",
+    "account.journal": "Journals (diarios)",
+    "account.account": "Chart of accounts (plan contable, cuentas)",
+    "account.tax": "Taxes (impuestos, IVA, VAT)",
+    "stock.picking": "Transfers / deliveries / receipts (albaranes, entregas, recepciones)",
+    "stock.move": "Stock moves (movimientos de stock)",
+    "stock.quant": "On-hand stock / inventory (existencias, inventario)",
+    "stock.warehouse": "Warehouses (almacenes)",
+    "project.project": "Projects (proyectos)",
+    "project.task": "Tasks (tareas)",
+    "hr.employee": "Employees (empleados)",
+    "hr.department": "Departments (departamentos)",
+    "mail.activity": "Activities / to-dos (actividades, tareas pendientes)",
+    "calendar.event": "Calendar meetings (reuniones, calendario)",
+    "helpdesk.ticket": "Helpdesk tickets (incidencias, soporte)",
+    "mrp.production": "Manufacturing orders (órdenes de fabricación)",
+}
+
+
+def _model_matches(model: str, label: str, search: Optional[str]) -> bool:
+    if not search:
+        return True
+    needle = search.strip().lower()
+    hay = f"{model} {label}".lower()
+    # match the whole needle or its stem (facturas -> factura, invoices -> invoice)
+    return needle in hay or (len(needle) > 4 and needle.rstrip("s") in hay)
+
 
 @_tool(READ_ONLY)
 async def odoo_list_models(search: Optional[str] = None, limit: int = 50) -> str:
-    """List installed business models (technical name and label), optionally filtered by text. Read-only."""
+    """
+    List installed business models (technical name and label), optionally filtered by text in any language
+    (e.g. 'invoice', 'factura', 'stock'). Read-only.
+    """
     domain: List[Any] = [["transient", "=", False]]
     if search:
         domain += ["|", ["model", "ilike", search], ["name", "ilike", search]]
     try:
         result = await _run_call("ir.model", "search_read", [domain], {"fields": ["model", "name"], "limit": max(1, min(int(limit or 50), 200))})
-        return _dumps([{"model": r.get("model"), "name": r.get("name")} for r in result or []])
+        rows = [{"model": r.get("model"), "name": r.get("name")} for r in result or []]
+        if search and not rows:
+            # 'factura' / 'invoice' are not technical names: fall back to the multilingual labels.
+            rows = [{"model": m, "name": label} for m, label in MODEL_LABELS.items() if _model_matches(m, label, search)]
+        return _dumps(rows)
     except OdooSafeError as exc:
         if "not allowed" not in str(exc) and "Access" not in str(exc):
             raise
@@ -690,15 +834,24 @@ async def odoo_list_models(search: Optional[str] = None, limit: int = 50) -> str
     cfg = get_config()
     key = (cfg.url, cfg.db, cfg.username)
     if key not in _ACCESSIBLE_MODELS:
-        found = []
-        for model in COMMON_MODELS:
-            try:
-                await _run_call(model, "search_count", [[["id", "=", 0]]])
-                found.append(model)
-            except OdooSafeError:
-                continue
-        _ACCESSIBLE_MODELS[key] = found
-    models = [m for m in _ACCESSIBLE_MODELS[key] if not search or search.lower() in m]
+        sem = asyncio.Semaphore(6)
+
+        async def _probe(model: str) -> Optional[str]:
+            async with sem:
+                try:
+                    await _run_call(model, "search_count", [[["id", "=", 0]]])
+                    return model
+                except Exception:
+                    return None
+
+        # Probing in parallel: sequentially this took 45-120 s on a slow server, past many MCP client timeouts.
+        found = await asyncio.gather(*(_probe(m) for m in COMMON_MODELS))
+        _ACCESSIBLE_MODELS[key] = [m for m in found if m]
+    models = [
+        {"model": m, "name": MODEL_LABELS.get(m, m)}
+        for m in _ACCESSIBLE_MODELS[key]
+        if _model_matches(m, MODEL_LABELS.get(m, ""), search)
+    ]
     return _dumps({"models": models, "note": "Common business models this user can read (no access to the full model registry)."})
 
 
@@ -736,7 +889,10 @@ async def odoo_approval_status(intent_id: str) -> str:
     """
     cfg = get_config()
     if not cfg.has_pro:
-        raise OdooSafeError("Approvals require ODOO_SAFE_GUARD_KEY (Pro Guard).")
+        raise OdooSafeError(
+            "No approvals exist in this installation: it is read-only (Community edition), so nothing is pending and "
+            "nothing was changed in Odoo. Do not retry; tell the user what change you would make so they can do it in Odoo."
+        )
     if not cfg.has_credentials:
         raise OdooSafeError(MISSING_CREDENTIALS)
     if not valid_intent_id(intent_id):

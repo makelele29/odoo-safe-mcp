@@ -22,8 +22,33 @@ def _guard_base_url(raw: str) -> str:
 
 
 def _parse_pii_mode(raw: str) -> str:
+    """off | mask | strict. Unknown values fail CLOSED to strict: a typo must never silently disable the shield."""
     mode = (raw or "").strip().lower()
-    return mode if mode in ("off", "mask", "strict") else "off"
+    if not mode or mode in ("off", "0", "false", "no", "none", "disabled"):
+        return "off"
+    if mode in ("mask", "masked", "masking"):
+        return "mask"
+    return "strict"
+
+
+_FALSY = ("", "0", "false", "no", "off", "none", "disabled")
+_TRUTHY = ("1", "true", "yes", "on", "enabled", "y", "si", "sí")
+
+
+def _parse_dry_run(raw: str) -> bool:
+    """Any non-empty value other than an explicit 'off' keeps the simulation ON (fail-closed: 'on' used to mean off)."""
+    return (raw or "").strip().lower() not in _FALSY
+
+
+def bool_flag_was_coerced(raw: str) -> bool:
+    mode = (raw or "").strip().lower()
+    return mode not in _FALSY and mode not in _TRUTHY
+
+
+def pii_mode_was_coerced(raw: str) -> bool:
+    """True when ODOO_PII_MODE holds a value that is not one of the documented ones (doctor warns about it)."""
+    mode = (raw or "").strip().lower()
+    return bool(mode) and mode not in ("off", "mask", "strict")
 
 
 def _parse_company_ids(raw: str) -> Tuple[int, ...]:
@@ -117,7 +142,7 @@ def get_config() -> Config:
         guard_key=os.getenv("ODOO_SAFE_GUARD_KEY", "").strip(),
         guard_url=_guard_base_url(os.getenv("ODOO_GUARD_PROXY_URL") or os.getenv("ODOO_GUARD_URL") or ""),
         timeout=timeout,
-        dry_run=os.getenv("ODOO_DRY_RUN", "").strip().lower() in ("1", "true", "yes"),
+        dry_run=_parse_dry_run(os.getenv("ODOO_DRY_RUN", "")),
         approval_wait=max(0.0, min(approval_wait, 120.0)),
         state_dir=state_dir,
         pii_mode=_parse_pii_mode(os.getenv("ODOO_PII_MODE", "")),

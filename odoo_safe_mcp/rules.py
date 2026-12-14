@@ -158,11 +158,34 @@ PII_FIELD_NAMES = {
     "street2",
     "contact_address",
     "contact_address_complete",
+    "contact_address_inline",
+    # search-only / derived fields that expose the same personal data (found by the agent bench, 2026-12)
+    "phone_mobile_search",
+    "email_domain_criterion",
+    "partner_bank_id",
+    "login",
 }
+
+# Read context keys allowed while the PII shield is on. Odoo display flags such as show_vat / show_address /
+# show_email change display_name to embed personal data, so every other key is dropped on reads.
+PII_SAFE_CONTEXT_KEYS = {"lang", "tz", "tz_offset", "active_test", "bin_size", "allowed_company_ids"}
+
+# Models whose display_name IS personal data (res.partner.bank.display_name == acc_number).
+PII_DISPLAY_NAME_MODELS = {"res.partner.bank"}
+
+# Models whose name_search also matches email / vat / ref / company_registry.
+PII_NAME_SEARCH_MODELS = {"res.partner", "res.partner.bank", "res.users"}
+
+_LIKE_OPERATORS = {"like", "ilike", "=like", "=ilike", "not like", "not ilike"}
+# many2one / x2many fields pointing at partners: a string value with a like operator triggers name_search there.
+_PARTNER_RELATION_FIELD_RE = re.compile(
+    r"^(?:.*_)?partner(?:_id|_ids)$|^(?:parent_id|child_ids|commercial_partner_id|user_ids|user_id|bank_ids|partner_bank_id)$",
+    re.IGNORECASE,
+)
 
 PII_FIELD_PATTERN = re.compile(
     r"^(?:.*_)?(vat|vat_number|iban|acc_number|bank_account_id|wage|salary|ssnid|sinid|passport_id|identification_id|birthday|emergency_phone|emergency_contact)$"
-    r"|^(?:work_|private_|partner_)?(email|email_normalized|email_from|email_formatted|reply_to|phone|phone_sanitized|mobile|mobile_phone|street|street2|contact_address|contact_address_complete)$"
+    r"|^(?:work_|private_|partner_)?(email|email_normalized|email_from|email_formatted|reply_to|phone|phone_sanitized|mobile|mobile_phone|street|street2|contact_address\w*|phone_mobile_search|email_domain_criterion|login)$"
     r"|^x_.*(?:dni|nif|nie|email|phone|mobile|iban|vat|ssn|salary|wage)",
     re.IGNORECASE,
 )
@@ -170,6 +193,9 @@ PII_FIELD_PATTERN = re.compile(
 _EMAIL_TEXT_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _IBAN_TEXT_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b")
 _DNI_CIF_TEXT_RE = re.compile(r"\b(?:ES[- ]?)?(?:\d{8}[A-Z]|[XYZ]\d{7}[A-Z]|[A-HJ-NP-SUVW]\d{7}[0-9A-J])\b")
+# Long digit runs (bank accounts that are not IBAN, US/intl phones without "+", tax ids...): 9+ digits,
+# optionally separated by spaces, dots, dashes or parentheses.
+_LONG_DIGITS_TEXT_RE = re.compile(r"(?<![\w/])[A-Za-z]{0,6}\(?\d(?:[\s().-]{0,2}\d){8,}(?![\w/])")
 _PHONE_TEXT_RE = re.compile(
     r"(?<!\w)(?:\+\d{1,3}[\s.-]?(?:\d[\s.-]?){6,12}\d|(?:[6789]\d{2}[\s.-]?\d{3}[\s.-]?\d{3}|[6789]\d[\s.-]?\d{2}[\s.-]?\d{2}[\s.-]?\d{2}))(?!\w)"
 )
@@ -235,7 +261,7 @@ _ASCII_WHITESPACE = " \t\n\r\x0b\x0c"
 _MODEL_NAME = re.compile(r"[A-Za-z0-9_.]+")
 _METHOD_NAME = re.compile(r"[A-Za-z0-9_]+")
 
-UPGRADE_URL = "https://odoosafemcp.stream/#pricing"
+UPGRADE_URL = "https://odoosafemcp.stream/en/#pricing"
 
 
 @dataclass
@@ -655,6 +681,76 @@ def find_pii_read_oracle(method: str, args: List[Any], kwargs: Dict[str, Any]) -
     )
 
 
+def _iter_domain_leaves(domain: Any):
+    if not isinstance(domain, (list, tuple)):
+        return
+    if len(domain) == 3 and isinstance(domain[0], str) and domain[0] not in ("&", "|", "!"):
+        yield domain
+        if isinstance(domain[2], (list, tuple)):
+            yield from _iter_domain_leaves(domain[2])
+        return
+    for item in domain:
+        if isinstance(item, (list, tuple)):
+            yield from _iter_domain_leaves(item)
+
+
+def find_pii_name_search_oracle(model: str, method: str, args: List[Any], kwargs: Dict[str, Any]) -> Optional[str]:
+    """
+    Text searches that Odoo resolves with name_search also match email / vat / ref / IBAN, so they work as a
+    character-by-character oracle even when no PII field is named. Blocked while the PII shield is on:
+      * name_search on partners / bank accounts / users,
+      * any domain leaf on display_name with a like operator,
+      * a like operator with a text value on a field pointing at partners (partner_id ilike 'abc').
+    Filtering on the plain stored 'name' field (e.g. ['partner_id.name', 'ilike', 'Acme']) stays allowed.
+    """
+    norm_model = (model or "").strip().lower()
+    norm_method = (method or "").strip().lower()
+    if norm_method in ("name_search", "_name_search", "name_create") and norm_model in PII_NAME_SEARCH_MODELS:
+        return f"{norm_model}.{norm_method}"
+    for kind, value in _iter_oracle_fields_and_domains(norm_method, args, kwargs, include_all_rg_fields=False):
+        if kind != "domain":
+            continue
+        for leaf in _iter_domain_leaves(value):
+            path, op, val = leaf[0], str(leaf[1]).strip().lower(), leaf[2]
+            last = path.strip().split(".")[-1].lower()
+            if last == "display_name" and op in _LIKE_OPERATORS | {"=", "!=", "in", "not in"}:
+                return path
+            if op in _LIKE_OPERATORS and isinstance(val, str) and _PARTNER_RELATION_FIELD_RE.match(last):
+                return path
+    return None
+
+
+def strip_unsafe_read_context(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """Drop every read-context key that is not in PII_SAFE_CONTEXT_KEYS (show_vat, show_address, show_email...)."""
+    ctx = kwargs.get("context") if isinstance(kwargs, dict) else None
+    if not isinstance(ctx, dict):
+        return kwargs
+    new_kwargs = dict(kwargs)
+    new_kwargs["context"] = {k: v for k, v in ctx.items() if k in PII_SAFE_CONTEXT_KEYS}
+    return new_kwargs
+
+
+def redact_pii_display_names(result: Any, model: str, mode: str) -> Any:
+    """For models whose display_name is itself personal data (bank accounts), mask display_name / name labels."""
+    norm_mode = (mode or "off").strip().lower()
+    if norm_mode not in ("mask", "strict") or (model or "").strip().lower() not in PII_DISPLAY_NAME_MODELS:
+        return result
+    if isinstance(result, list):
+        out = []
+        for item in result:
+            if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], int) and isinstance(item[1], str):
+                out.append([item[0], _mask_pii_value(item[1], norm_mode)])
+            else:
+                out.append(redact_pii_display_names(item, model, norm_mode))
+        return out
+    if isinstance(result, dict):
+        return {
+            k: (_mask_pii_value(v, norm_mode) if str(k) in ("display_name", "name", "rec_name") and isinstance(v, str) else v)
+            for k, v in result.items()
+        }
+    return result
+
+
 def scrub_pii_text(text: str, mode: str = "strict") -> str:
     """Redact or mask raw emails, IBANs, DNIs/NIEs/CIFs and phone numbers inside free-form text."""
     norm_mode = (mode or "off").strip().lower()
@@ -686,7 +782,8 @@ def scrub_pii_text(text: str, mode: str = "strict") -> str:
     out = _IBAN_TEXT_RE.sub(_repl_iban, text)
     out = _EMAIL_TEXT_RE.sub(_repl_email, out)
     out = _DNI_CIF_TEXT_RE.sub(_repl_id_or_phone, out)
-    return _PHONE_TEXT_RE.sub(_repl_id_or_phone, out)
+    out = _PHONE_TEXT_RE.sub(_repl_id_or_phone, out)
+    return _LONG_DIGITS_TEXT_RE.sub(_repl_id_or_phone, out)
 
 
 def _mask_pii_value(value: Any, mode: str) -> Any:
@@ -957,10 +1054,13 @@ def evaluate_rule(
             allowed=False,
             requires_guard_proxy=False,
             reason=(
-                f"🔒 Odoo Safe MCP (Free Tier) operates in Strict Read-Only Mode. "
-                f"Method '{method}' on model '{model}' is classified as {decision.level.value}.\n"
-                f"To enable guarded write access and Human-in-the-Loop Slack approvals, "
-                f"get a Pro API Key at {UPGRADE_URL} and configure ODOO_SAFE_GUARD_KEY."
+                f"🔒 NOT EXECUTED — nothing was changed in Odoo. This installation is read-only (Odoo Safe MCP "
+                f"Community edition): '{method}' on '{model}' is a change ({'guarded draft' if decision.level == RiskLevel.YELLOW else 'critical change'}), "
+                "and changes need the Pro edition, where a person on the team approves them first.\n"
+                "Next step for the assistant: do NOT retry with another method or tool — every change is blocked the same way. "
+                "Tell the user exactly what you would change (record, field, old → new value) so they can do it in Odoo "
+                "themselves, and keep helping with read-only questions.\n"
+                f"For the administrator: approvals with Pro Guard → {UPGRADE_URL}"
             ),
             sanitized_args=decision.sanitized_args,
             sanitized_kwargs=decision.sanitized_kwargs,

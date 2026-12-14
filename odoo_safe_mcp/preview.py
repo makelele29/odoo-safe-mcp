@@ -178,9 +178,13 @@ def _estimate_create_amount_details(
                 if price is None or discount_val is None:
                     uncertain = True
                     continue
+                if discount_val < 0.0 or discount_val > 100.0:
+                    # Odoo applies the raw value: a -9900 % "discount" multiplies the line by 100. Clamping it
+                    # would under-estimate the draft and let it slip under ODOO_DRAFT_MAX_AMOUNT, so fail closed.
+                    uncertain = True
+                    continue
                 price = abs(price)
-                discount = max(0.0, min(discount_val, 100.0))
-                total += qty * price * (1.0 - discount / 100.0)
+                total += qty * price * (1.0 - discount_val / 100.0)
                 found = True
 
     return (round(total, 2) if found else None), uncertain

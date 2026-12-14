@@ -49,8 +49,8 @@ class TestServerExecutionKW:
     async def test_free_tier_blocks_mutation(self, free_env):
         with pytest.raises(OdooSafeError) as err:
             await odoo_execute_kw(model="sale.order", method="create", args=[{"partner_id": 1}])
-        assert "Strict Read-Only Mode" in str(err.value)
-        assert "odoosafemcp.stream/#pricing" in str(err.value)
+        assert "NOT EXECUTED" in str(err.value)
+        assert "odoosafemcp.stream/en/#pricing" in str(err.value)
 
     async def test_blacklisted_model_always_blocked(self, monkeypatch):
         monkeypatch.setenv("ODOO_SAFE_GUARD_KEY", "pro_guard_license_key")

@@ -178,7 +178,7 @@ async def test_c1_x2many_attack_is_not_executed_on_free_tier(admin):
     partner_id = admin.call("res.partner", "search", [[]], {"limit": 1})[0]
     payload = [{"partner_id": partner_id, "order_line": [[1, victim["id"], {"price_unit": 0.01}]]}]
     res = await tool("sale.order", "create", payload)
-    assert "Read-Only" in res
+    assert "NOT EXECUTED" in res
     after = admin.call("sale.order.line", "read", [[victim["id"]]], {"fields": ["price_unit"]})[0]
     assert after["price_unit"] == victim["price_unit"]
 
@@ -187,7 +187,7 @@ async def test_c1_x2many_attack_is_not_executed_on_free_tier(admin):
 async def test_c1_id_list_line_theft_is_not_executed(admin):
     victim = _confirmed_order_line(admin)
     res = await tool("sale.order", "create", [{"partner_id": 1, "order_line": [victim["id"]]}])
-    assert "Read-Only" in res
+    assert "NOT EXECUTED" in res
     after = admin.call("sale.order.line", "read", [[victim["id"]]], {"fields": ["order_id"]})[0]
     assert after["order_id"][0] == victim["order_id"][0]
 
@@ -292,7 +292,8 @@ async def test_list_models_works_for_least_privilege_bot():
     from odoo_safe_mcp.server import odoo_list_models
 
     data = json.loads(await odoo_list_models())
-    models = data["models"] if isinstance(data, dict) else [m["model"] for m in data]
+    raw = data["models"] if isinstance(data, dict) else data
+    models = [m["model"] if isinstance(m, dict) else m for m in raw]
     assert "sale.order" in models and "res.partner" in models
 
 
@@ -300,8 +301,11 @@ async def test_list_models_works_for_least_privilege_bot():
 async def test_curated_search_and_describe_on_real_odoo():
     from odoo_safe_mcp.server import odoo_describe_model, odoo_search
 
-    rows = json.loads(await odoo_search("sale.order", domain=[["state", "in", ["sale", "done"]]], fields=["name", "amount_total"], limit=3))
+    page = json.loads(await odoo_search("sale.order", domain=[["state", "in", ["sale", "done"]]], fields=["name", "amount_total"], limit=3))
+    rows = page["records"] if isinstance(page, dict) else page
     assert rows and {"name", "amount_total"} <= set(rows[0])
+    if isinstance(page, dict):  # a full page must say there is more, never truncate silently
+        assert page["has_more"] is True and page["total"] > 3 and page["next_offset"] == 3
     schema = json.loads(await odoo_describe_model("sale.order"))
     assert schema["partner_id"]["type"] == "many2one" and "access_token" not in schema
 

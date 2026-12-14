@@ -54,8 +54,23 @@ class TestDraftAmountAntiBypass:
                 "order_line": [[0, 0, {"product_id": 5, "product_uom_qty": 10, "price_unit": 100.0, "discount": 200}]],
             }
         ]
-        amt, _ = _estimate_create_amount_details("sale.order", payload)
-        assert amt == 0.0
+        amt, uncertain = _estimate_create_amount_details("sale.order", payload)
+        assert amt is None and uncertain is True
+
+    def test_negative_discount_cannot_hide_inflated_amount(self):
+        # Odoo turns discount=-9900 on 1 x 100 into a 10,000 line: it must not be estimated as 100.
+        payload = [
+            {
+                "partner_id": 7,
+                "order_line": [[0, 0, {"product_id": 5, "product_uom_qty": 1, "price_unit": 100.0, "discount": -9900}]],
+            }
+        ]
+        amt, uncertain = _estimate_create_amount_details("sale.order", payload)
+        assert amt is None and uncertain is True
+
+    def test_regular_discount_still_estimated(self):
+        payload = [{"partner_id": 7, "order_line": [[0, 0, {"product_id": 5, "product_uom_qty": 2, "price_unit": 100.0, "discount": 25}]]}]
+        assert _estimate_create_amount_details("sale.order", payload) == (150.0, False)
 
     def test_missing_price_unit_without_catalog_marks_uncertain(self):
         payload = [{"partner_id": 7, "order_line": [[0, 0, {"product_id": 5, "product_uom_qty": 100}]]}]
