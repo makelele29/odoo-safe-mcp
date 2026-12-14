@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.makelele29/odoo-safe-mcp",
   "title": "Odoo Safe MCP",
-  "description": "Deterministic AI firewall & MCP server for Odoo 14-20 with GDPR PII redaction, guarded drafts, and zero-credential Slack/Teams/Telegram approvals.",
+  "description": "AI firewall MCP server for Odoo 14-20: GDPR PII masking, guarded drafts and human approvals.",
   "repository": {
     "url": "https://github.com/makelele29/odoo-safe-mcp",
     "source": "github"
