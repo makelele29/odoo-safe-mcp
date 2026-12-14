@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased (3.1.3) — findings of the agent test bench on a real Odoo 18
+## 3.1.3 — 2026-12-14
+
+Findings of the agent test bench on a real Odoo 18.
 
 ### Security & GDPR PII shield
 - **Draft threshold bypass:** a negative line discount (e.g. `discount: -9900`, which Odoo turns into ×100) was clamped to 0 % and let an inflated draft slip under `ODOO_DRAFT_MAX_AMOUNT`. Out-of-range discounts now make the estimate uncertain → human approval (fail-closed).

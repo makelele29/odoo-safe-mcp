@@ -85,7 +85,7 @@ Manual configuration (`claude_desktop_config.json` or `.cursor/mcp.json`):
   "mcpServers": {
     "odoo": {
       "command": "uvx",
-      "args": ["odoo-safe-mcp@3.1.2"],
+      "args": ["odoo-safe-mcp@3.1.3"],
       "env": {
         "ODOO_URL": "https://your-company.odoo.com",
         "ODOO_DB": "your-database",
